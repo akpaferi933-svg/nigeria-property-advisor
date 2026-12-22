@@ -1,167 +1,96 @@
-import os
-from typing import Dict, List
+from pathlib import Path
+import joblib
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import GradientBoostingRegressor
-import joblib
+from sklearn.cluster import KMeans
+from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler
 
-from backend import NIGERIA_MARKET_DATA, PROPERTY_TYPE_MULTIPLIERS, get_location_metrics
+ARTIFACT_DIR = Path(__file__).resolve().parent
+REGIME_MODEL_PATH = ARTIFACT_DIR / "market_regime_model.pkl"
 
-MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nigeria_property_model.pkl")
+
+def fit_unsupervised_market_model(
+    location_df: pd.DataFrame,
+    n_clusters: int = 4,
+    random_state: int = 42,
+) -> dict:
+    """Learn market clusters and price/yield anomalies without manual tier rules."""
+    if location_df.empty:
+        return {"clusters": pd.Series(dtype=int), "anomalies": pd.Series(dtype=int)}
+
+    features = location_df[["estimated_price", "cagr", "rental_yield"]].copy()
+    features["log_price"] = np.log1p(features["estimated_price"].clip(lower=0))
+    X = features[["log_price", "cagr", "rental_yield"]].to_numpy(dtype=float)
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+    effective_clusters = min(n_clusters, len(location_df))
+    if effective_clusters >= 2:
+        kmeans = KMeans(n_clusters=effective_clusters, n_init=10, random_state=random_state)
+        cluster_ids = kmeans.fit_predict(X_scaled)
+    else:
+        kmeans = None
+        cluster_ids = np.zeros(len(location_df), dtype=int)
+
+    if len(location_df) >= 5:
+        iso = IsolationForest(contamination=0.1, random_state=random_state)
+        # -1 = anomaly/outlier, 1 = normal market pattern
+        anomaly_flags = iso.fit_predict(X_scaled)
+    else:
+        iso = None
+        anomaly_flags = np.ones(len(location_df), dtype=int)
+
+    bundle = {
+        "scaler": scaler,
+        "kmeans": kmeans,
+        "iso": iso,
+        "feature_cols": ["log_price", "cagr", "rental_yield"],
+    }
+    joblib.dump(bundle, REGIME_MODEL_PATH)
+
+    return {
+        "cluster_ids": cluster_ids,
+        "anomaly_flags": anomaly_flags,
+        "bundle": bundle,
+    }
 
 
-def get_historical_trend(market_view: str = "2026") -> pd.DataFrame:
-    years = list(range(2016, 2027))
-    # Calibrated national prime/core trajectory reaching N820M in 2026
-    prices = [
-        205_000_000,
-        245_000_000,
-        290_000_000,
-        340_000_000,
-        395_000_000,
-        455_000_000,
-        525_000_000,
-        595_000_000,
-        665_000_000,
-        730_000_000,
-        820_000_000,
-    ]
-    df = pd.DataFrame({"Year": years, "Average_Price": prices})
-    if market_view == "2025":
-        return df[df["Year"] <= 2025].copy()
-    if market_view == "Last 5 Years":
-        return df[df["Year"] >= 2021].copy()
+def apply_unsupervised_signals(location_df: pd.DataFrame, auto_fit: bool = True) -> pd.DataFrame:
+    """Attach learned regime labels and anomaly flags to a location DataFrame."""
+    df = location_df.copy()
+    if df.empty:
+        df["regime_cluster"] = []
+        df["is_market_anomaly"] = []
+        return df
+
+    if not REGIME_MODEL_PATH.exists() and auto_fit:
+        fit_unsupervised_market_model(df)
+
+    if not REGIME_MODEL_PATH.exists():
+        df["regime_cluster"] = 0
+        df["is_market_anomaly"] = False
+        return df
+
+    bundle = joblib.load(REGIME_MODEL_PATH)
+    features = pd.DataFrame(
+        {
+            "log_price": np.log1p(df["estimated_price"].clip(lower=0)),
+            "cagr": df["cagr"],
+            "rental_yield": df["rental_yield"],
+        }
+    )
+    X_scaled = bundle["scaler"].transform(features[bundle["feature_cols"]].to_numpy(dtype=float))
+
+    if bundle["kmeans"] is not None:
+        df["regime_cluster"] = bundle["kmeans"].predict(X_scaled)
+    else:
+        df["regime_cluster"] = 0
+
+    if bundle["iso"] is not None and len(df) >= 5:
+        df["is_market_anomaly"] = bundle["iso"].predict(X_scaled) == -1
+    else:
+        df["is_market_anomaly"] = False
+
     return df
-
-
-def train_valuation_model() -> Dict[str, float]:
-    rows = []
-    states = list(NIGERIA_MARKET_DATA.keys())
-    prop_types = list(PROPERTY_TYPE_MULTIPLIERS.keys())
-
-    for s_idx, state in enumerate(states):
-        for a_idx, (area, info) in enumerate(NIGERIA_MARKET_DATA[state]["areas"].items()):
-            for p_idx, p_type in enumerate(prop_types):
-                price = info["base_price"] * PROPERTY_TYPE_MULTIPLIERS[p_type]
-                rows.append(
-                    {
-                        "state_idx": s_idx,
-                        "area_idx": a_idx,
-                        "prop_idx": p_idx,
-                        "cagr": info["cagr"],
-                        "yield": info["yield"],
-                        "target_price": price,
-                    }
-                )
-    df = pd.DataFrame(rows)
-    X = df[["state_idx", "area_idx", "prop_idx", "cagr", "yield"]]
-    y = np.log1p(df["target_price"])
-
-    model = GradientBoostingRegressor(n_estimators=180, max_depth=4, random_state=42)
-    model.fit(X, y)
-    joblib.dump(model, MODEL_PATH)
-
-    return {
-        "samples_trained": len(df),
-        "states_covered": len(states),
-        "r2_score": round(float(model.score(X, y)), 4),
-    }
-
-
-def forecast_property_values(
-    state: str,
-    area: str,
-    property_type: str,
-    acquisition_year: int = 2026,
-    target_year: int = 2040,
-    custom_cagr: float = None,
-) -> Dict:
-    metrics = get_location_metrics(state, area, property_type)
-    start_price = float(metrics["estimated_price"])
-    base_rate = float(custom_cagr) if custom_cagr is not None else float(metrics["cagr"])
-
-    # Calibrated spread matching the UI mockup (+320.3% over 14 years at 10.8% base)
-    opt_rate = base_rate + 0.012
-    cons_rate = max(0.03, base_rate - 0.012)
-
-    if target_year <= acquisition_year:
-        target_year = acquisition_year + 1
-
-    years = list(range(acquisition_year, target_year + 1))
-    records = []
-    for yr in years:
-        n = yr - acquisition_year
-        opt_val = round(start_price * ((1 + opt_rate) ** n))
-        base_val = round(start_price * ((1 + base_rate) ** n))
-        cons_val = round(start_price * ((1 + cons_rate) ** n))
-        records.append(
-            {
-                "Year": yr,
-                "Optimistic": opt_val,
-                "Base Estimate": base_val,
-                "Conservative": cons_val,
-            }
-        )
-
-    df = pd.DataFrame(records)
-    final_row = df.iloc[-1]
-    total_growth_pct = ((final_row["Base Estimate"] - start_price) / start_price) * 100.0
-
-    return {
-        "metrics": metrics,
-        "years_covered": target_year - acquisition_year,
-        "annualised_growth_pct": round(base_rate * 100.0, 1),
-        "total_growth_pct": round(total_growth_pct, 1),
-        "start_price": round(start_price),
-        "projected_base": int(final_row["Base Estimate"]),
-        "projected_optimistic": int(final_row["Optimistic"]),
-        "projected_conservative": int(final_row["Conservative"]),
-        "series": df,
-    }
-
-
-def build_all_locations_map_df(state_filter: str = "All States + FCT", property_type: str = "Detached House") -> pd.DataFrame:
-    records: List[Dict] = []
-    for state, st_data in NIGERIA_MARKET_DATA.items():
-        if state_filter != "All States + FCT" and state != state_filter:
-            continue
-        for area in st_data["areas"].keys():
-            fc = forecast_property_values(state, area, property_type, 2026, 2040)
-            m = fc["metrics"]
-            price = m["estimated_price"]
-            if price >= 1_000_000_000:
-                band = "≥ ₦1.0B (Prime)"
-                color = "#15803D"
-                size = 24
-            elif price >= 500_000_000:
-                band = "₦500M – ₦999M"
-                color = "#22C55E"
-                size = 19
-            elif price >= 200_000_000:
-                band = "₦200M – ₦499M"
-                color = "#86EFAC"
-                size = 15
-            else:
-                band = "< ₦200M"
-                color = "#BBF7D0"
-                size = 12
-
-            records.append(
-                {
-                    "location_id": f"{area}, {state}",
-                    "state": state,
-                    "area": area,
-                    "lat": m["lat"],
-                    "lon": m["lon"],
-                    "estimated_price": price,
-                    "projected_2040": fc["projected_base"],
-                    "total_growth": fc["total_growth_pct"],
-                    "yoy_growth": round(m["yoy"] * 100, 1),
-                    "rental_yield": round(m["rental_yield"] * 100, 1),
-                    "market_tier": m["market_tier"],
-                    "band": band,
-                    "color": color,
-                    "size": size,
-                }
-            )
-    return pd.DataFrame(records)
